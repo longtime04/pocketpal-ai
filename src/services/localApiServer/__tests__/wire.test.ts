@@ -4,6 +4,7 @@ import type {
 } from '../../../utils/completionTypes';
 import {
   buildChatParams,
+  createToolCallDiffer,
   DEFAULT_MAX_TOKENS,
   errorBody,
   MAX_TOKENS_LIMIT,
@@ -161,14 +162,15 @@ describe('validateChatRequest and buildChatParams', () => {
   });
 
   it.each([
-    [{tools: [{type: 'function'}]}, 'tools'],
-    [{tool_choice: 'auto'}, 'tool_choice'],
     [{n: 2}, 'n'],
     [{logprobs: true}, 'logprobs'],
     [
       {
         messages: [
-          {role: 'user', content: [{type: 'image_url', image_url: {}}]},
+          {
+            role: 'user',
+            content: [{type: 'input_audio', input_audio: {data: 'AA'}}],
+          },
         ],
       },
       'non-text content parts',
@@ -186,7 +188,7 @@ describe('validateChatRequest and buildChatParams', () => {
     ['a non-object body', []],
     ['missing messages', {}],
     ['empty messages', {messages: []}],
-    ['an unknown role', {messages: [{role: 'tool', content: 'x'}]}],
+    ['an unknown role', {messages: [{role: 'narrator', content: 'x'}]}],
     ['non-string content', {messages: [{role: 'user', content: 3}]}],
     ['a non-numeric temperature', {...user, temperature: 'hot'}],
     ['a non-string stop', {...user, stop: [1]}],
@@ -195,6 +197,247 @@ describe('validateChatRequest and buildChatParams', () => {
       status: 400,
       code: 'invalid_request',
     });
+  });
+});
+
+describe('vision and tool calling', () => {
+  const jpeg = 'data:image/jpeg;base64,/9j/4AAQSkZJRg==';
+  const tool = {
+    type: 'function',
+    function: {
+      name: 'tap',
+      description: 'Tap a point',
+      parameters: {type: 'object', properties: {x: {type: 'number'}}},
+    },
+  };
+
+  it('accepts a JPEG data-URI image part', () => {
+    const {params} = mapped({
+      messages: [
+        {
+          role: 'user',
+          content: [
+            {type: 'text', text: 'what is this?'},
+            {type: 'image_url', image_url: {url: jpeg}},
+          ],
+        },
+      ],
+    });
+    expect(params.messages).toEqual([
+      {
+        role: 'user',
+        content: [
+          {type: 'text', text: 'what is this?'},
+          {type: 'image_url', image_url: {url: jpeg}},
+        ],
+      },
+    ]);
+  });
+
+  it('prepends an empty text part for image-only content', () => {
+    const {params} = mapped({
+      messages: [
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'image_url',
+              image_url: {url: 'data:image/png;base64,iVBORw0KGgo='},
+            },
+          ],
+        },
+      ],
+    });
+    expect(params.messages).toEqual([
+      {
+        role: 'user',
+        content: [
+          {type: 'text', text: ''},
+          {
+            type: 'image_url',
+            image_url: {url: 'data:image/png;base64,iVBORw0KGgo='},
+          },
+        ],
+      },
+    ]);
+  });
+
+  it.each([
+    ['a remote image URL', 'https://example.com/a.jpg'],
+    ['a device path', 'file:///data/photo.jpg'],
+    ['a GIF data URI', 'data:image/gif;base64,R0lGODlh'],
+    ['malformed base64', 'data:image/jpeg;base64,abc'],
+  ])('rejects %s as invalid', (_label, url) => {
+    expect(
+      rejected({
+        messages: [
+          {role: 'user', content: [{type: 'image_url', image_url: {url}}]},
+        ],
+      }),
+    ).toMatchObject({status: 400, code: 'invalid_request'});
+  });
+
+  it('rejects images in system messages', () => {
+    expect(
+      rejected({
+        messages: [
+          {
+            role: 'system',
+            content: [{type: 'image_url', image_url: {url: jpeg}}],
+          },
+        ],
+      }),
+    ).toMatchObject({status: 400, code: 'invalid_request'});
+  });
+
+  it('maps the developer role to system', () => {
+    const {params} = mapped({
+      messages: [{role: 'developer', content: 'be brief'}],
+    });
+    expect(params.messages).toEqual([{role: 'system', content: 'be brief'}]);
+  });
+
+  it('passes tools and tool_choice auto to the engine params', () => {
+    const {params} = mapped({...user, tools: [tool], tool_choice: 'auto'});
+    expect(params.tools).toEqual([tool]);
+    expect(params.tool_choice).toBe('auto');
+  });
+
+  it('defaults tool_choice to auto when tools are present', () => {
+    const {params, toolChoice} = mapped({...user, tools: [tool]});
+    expect(toolChoice).toBe('auto');
+    expect(params.tool_choice).toBe('auto');
+  });
+
+  it('drops tools when tool_choice is none', () => {
+    const {params} = mapped({...user, tools: [tool], tool_choice: 'none'});
+    expect(params).not.toHaveProperty('tools');
+    expect(params.tool_choice).toBe('none');
+  });
+
+  it('honours a named tool_choice by offering only that tool', () => {
+    const choice = {type: 'function', function: {name: 'tap'}};
+    const other = {
+      type: 'function',
+      function: {name: 'swipe', parameters: {type: 'object', properties: {}}},
+    };
+    const {params, toolChoice} = mapped({
+      ...user,
+      tools: [tool, other],
+      tool_choice: choice,
+    });
+    expect(toolChoice).toEqual(choice);
+    expect(params.tools).toEqual([tool]);
+    expect(params.tool_choice).toBe('required');
+  });
+
+  it('rejects a named tool_choice for an undeclared tool', () => {
+    expect(
+      rejected({
+        ...user,
+        tools: [tool],
+        tool_choice: {type: 'function', function: {name: 'swipe'}},
+      }),
+    ).toMatchObject({status: 400, code: 'invalid_request'});
+  });
+
+  it('rejects a tool without a function name', () => {
+    expect(rejected({...user, tools: [{type: 'function'}]})).toMatchObject({
+      status: 400,
+      code: 'invalid_request',
+    });
+  });
+
+  it('accepts assistant tool_calls and tool results', () => {
+    const {params} = mapped({
+      messages: [
+        {role: 'user', content: 'tap it'},
+        {
+          role: 'assistant',
+          content: null,
+          tool_calls: [
+            {
+              id: 'call_1',
+              type: 'function',
+              function: {name: 'tap', arguments: {x: 10}},
+            },
+          ],
+        },
+        {role: 'tool', tool_call_id: 'call_1', content: 'tapped'},
+      ],
+      tools: [tool],
+    });
+    expect(params.messages).toEqual([
+      {role: 'user', content: 'tap it'},
+      {
+        role: 'assistant',
+        content: '',
+        tool_calls: [
+          {
+            id: 'call_1',
+            type: 'function',
+            function: {name: 'tap', arguments: '{"x":10}'},
+          },
+        ],
+      },
+      {role: 'tool', tool_call_id: 'call_1', content: 'tapped'},
+    ]);
+  });
+
+  it('synthesises ids for assistant tool calls without one', () => {
+    const {params} = mapped({
+      messages: [
+        {
+          role: 'assistant',
+          content: '',
+          tool_calls: [{function: {name: 'tap', arguments: '{}'}}],
+        },
+      ],
+    });
+    expect(params.messages).toEqual([
+      {
+        role: 'assistant',
+        content: '',
+        tool_calls: [
+          {
+            id: 'call_0_0',
+            type: 'function',
+            function: {name: 'tap', arguments: '{}'},
+          },
+        ],
+      },
+    ]);
+  });
+
+  it('rejects a tool message without a tool_call_id', () => {
+    expect(
+      rejected({messages: [{role: 'tool', content: 'tapped'}]}),
+    ).toMatchObject({status: 400, code: 'invalid_request'});
+  });
+
+  it('carries tool-result images in a following user message', () => {
+    const {params} = mapped({
+      messages: [
+        {
+          role: 'tool',
+          tool_call_id: 'call_1',
+          content: [
+            {type: 'text', text: 'screen after tap'},
+            {type: 'image_url', image_url: {url: jpeg}},
+          ],
+        },
+      ],
+    });
+    expect(params.messages).toEqual([
+      {role: 'tool', tool_call_id: 'call_1', content: 'screen after tap'},
+      {
+        role: 'user',
+        content: [
+          {type: 'text', text: 'screen after tap'},
+          {type: 'image_url', image_url: {url: jpeg}},
+        ],
+      },
+    ]);
   });
 });
 
@@ -266,6 +509,68 @@ describe('response shapes', () => {
     const made = newCompletionIds('m', 1700000000999);
     expect(made.created).toBe(1700000000);
     expect(made.id).toMatch(/^chatcmpl-[a-z0-9]+$/);
+  });
+
+  it('builds a tool-calling completion', () => {
+    const withTools: CompletionResult = {
+      text: '',
+      content: '',
+      tool_calls: [
+        {
+          id: null,
+          type: 'function',
+          function: {name: 'tap', arguments: '{"x":10}'},
+        },
+      ] as unknown as CompletionResult['tool_calls'],
+      tokens_evaluated: 9,
+      tokens_predicted: 4,
+    };
+    expect(toCompletion(withTools, ids)).toMatchObject({
+      choices: [
+        {
+          message: {
+            role: 'assistant',
+            content: '',
+            tool_calls: [
+              {
+                id: 'call_0',
+                type: 'function',
+                function: {name: 'tap', arguments: '{"x":10}'},
+              },
+            ],
+          },
+          finish_reason: 'tool_calls',
+        },
+      ],
+    });
+    expect(toFinalChunk(withTools, ids, false)).toMatchObject({
+      choices: [{delta: {}, finish_reason: 'tool_calls'}],
+    });
+  });
+
+  it('diffs cumulative tool-call snapshots into streaming deltas', () => {
+    const diff = createToolCallDiffer();
+    const snapshot = (args: string) =>
+      [
+        {
+          id: 'call_9',
+          type: 'function',
+          function: {name: 'tap', arguments: args},
+        },
+      ] as CompletionResult['tool_calls'];
+    expect(diff(snapshot('{"x"'))).toEqual([
+      {
+        index: 0,
+        id: 'call_9',
+        type: 'function',
+        function: {name: 'tap', arguments: '{"x"'},
+      },
+    ]);
+    expect(diff(snapshot('{"x":10}'))).toEqual([
+      {index: 0, function: {arguments: ':10}'}},
+    ]);
+    expect(diff(snapshot('{"x":10}'))).toEqual([]);
+    expect(diff(undefined)).toEqual([]);
   });
 
   it('builds an OpenAI error body', () => {

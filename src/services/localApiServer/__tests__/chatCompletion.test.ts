@@ -1,4 +1,5 @@
 import {LlamaContext} from 'llama.rn';
+import * as RNFS from '@dr.pogodin/react-native-fs';
 
 import {
   LocalCompletionEngine,
@@ -222,7 +223,7 @@ describe('serveChatCompletion', () => {
   it('answers 400 before taking a lease for an invalid body', async () => {
     withLocalModel();
     const {channel, text} = makeChannel();
-    await serveChatCompletion(body({tools: [{type: 'function'}]}), channel);
+    await serveChatCompletion(body({n: 2}), channel);
     expect(statusOf(text())).toBe(400);
     expect(mockStore.acquireGeneration).not.toHaveBeenCalled();
   });
@@ -410,6 +411,168 @@ describe('serveChatCompletion', () => {
     fake.settle({});
     await third;
     expect(fake.context.completion).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe('vision and tool calling', () => {
+  const tool = {
+    type: 'function',
+    function: {
+      name: 'tap',
+      parameters: {type: 'object', properties: {x: {type: 'number'}}},
+    },
+  };
+  const toolCall = (args: string) =>
+    [
+      {
+        id: 'call_7',
+        type: 'function',
+        function: {name: 'tap', arguments: args},
+      },
+    ] as CompletionResult['tool_calls'];
+
+  it('answers a non-stream tool call and passes tools to the engine', async () => {
+    const fake = withLocalModel();
+    const {channel, text} = makeChannel();
+    const served = serveChatCompletion(
+      body({tools: [tool], tool_choice: 'auto'}),
+      channel,
+    );
+    await flush();
+    fake.settle({content: '', tool_calls: toolCall('{"x":10}')});
+    await served;
+
+    expect(statusOf(text())).toBe(200);
+    expect(jsonOf(text())).toMatchObject({
+      choices: [
+        {
+          message: {
+            role: 'assistant',
+            content: '',
+            tool_calls: [
+              {
+                id: 'call_7',
+                type: 'function',
+                function: {name: 'tap', arguments: '{"x":10}'},
+              },
+            ],
+          },
+          finish_reason: 'tool_calls',
+        },
+      ],
+    });
+    const params = fake.context.completion.mock.calls[0][0] as {
+      tools?: unknown;
+      tool_choice?: unknown;
+    };
+    expect(params.tools).toEqual([tool]);
+    expect(params.tool_choice).toBe('auto');
+    expect(leases[0].end).toHaveBeenCalledTimes(1);
+  });
+
+  it('streams tool-call deltas and finishes with tool_calls', async () => {
+    const fake = withLocalModel();
+    const {channel, text} = makeChannel();
+    const served = serveChatCompletion(
+      body({stream: true, tools: [tool]}),
+      channel,
+    );
+    await flush();
+    fake.emit({tool_calls: toolCall('{"x"')});
+    fake.emit({tool_calls: toolCall('{"x":10}')});
+    fake.settle({content: '', tool_calls: toolCall('{"x":10}')});
+    await served;
+
+    const frames = framesOf(text());
+    expect(frames.map(f => (f === '[DONE]' ? f : f.choices[0]))).toEqual([
+      {
+        index: 0,
+        delta: {
+          role: 'assistant',
+          tool_calls: [
+            {
+              index: 0,
+              id: 'call_7',
+              type: 'function',
+              function: {name: 'tap', arguments: '{"x"'},
+            },
+          ],
+        },
+        finish_reason: null,
+      },
+      {
+        index: 0,
+        delta: {tool_calls: [{index: 0, function: {arguments: ':10}'}}]},
+        finish_reason: null,
+      },
+      {index: 0, delta: {}, finish_reason: 'tool_calls'},
+      '[DONE]',
+    ]);
+  });
+
+  it('materialises image data URIs to cache files for the engine', async () => {
+    const fake = withLocalModel();
+    const writeFile = RNFS.writeFile as jest.Mock;
+    const unlink = RNFS.unlink as jest.Mock;
+    writeFile.mockClear();
+    unlink.mockClear();
+    const {channel, text} = makeChannel();
+    const served = serveChatCompletion(
+      {
+        messages: [
+          {
+            role: 'user',
+            content: [
+              {type: 'text', text: 'what is on screen?'},
+              {
+                type: 'image_url',
+                image_url: {url: 'data:image/jpeg;base64,/9j/4AAQSkZJRg=='},
+              },
+            ],
+          },
+        ],
+      },
+      channel,
+    );
+    await flush();
+    await flush();
+    fake.settle({content: 'a button'});
+    await served;
+
+    expect(statusOf(text())).toBe(200);
+    expect(writeFile).toHaveBeenCalledTimes(1);
+    const [path, base64, encoding] = writeFile.mock.calls[0];
+    expect(path).toMatch(/local-api-images\/.+\.jpg$/);
+    expect(base64).toBe('/9j/4AAQSkZJRg==');
+    expect(encoding).toBe('base64');
+    const params = fake.context.completion.mock.calls[0][0] as {
+      messages: {content: {type: string; image_url?: {url: string}}[]}[];
+    };
+    expect(params.messages[0].content[1].image_url?.url).toBe(path);
+    expect(unlink).toHaveBeenCalledWith(path);
+  });
+
+  it('answers 400 for a remote image URL without taking a lease', async () => {
+    withLocalModel();
+    const {channel, text} = makeChannel();
+    await serveChatCompletion(
+      {
+        messages: [
+          {
+            role: 'user',
+            content: [
+              {
+                type: 'image_url',
+                image_url: {url: 'https://example.com/a.jpg'},
+              },
+            ],
+          },
+        ],
+      },
+      channel,
+    );
+    expect(statusOf(text())).toBe(400);
+    expect(mockStore.acquireGeneration).not.toHaveBeenCalled();
   });
 });
 

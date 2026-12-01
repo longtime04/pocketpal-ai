@@ -1,4 +1,5 @@
 import {toJS} from 'mobx';
+import * as RNFS from '@dr.pogodin/react-native-fs';
 
 import {LocalCompletionEngine} from '../../api/completionEngines';
 import {
@@ -25,6 +26,7 @@ import {
   buildChatParams,
   ChunkDelta,
   CompletionIds,
+  createToolCallDiffer,
   errorBody,
   newCompletionIds,
   toChunk,
@@ -60,6 +62,91 @@ const internalError = (error: unknown): WireError => ({
   type: 'server_error',
   code: 'internal_error',
 });
+
+const BAD_IMAGE: WireError = {
+  status: 400,
+  message: 'image data could not be decoded',
+  type: 'invalid_request_error',
+  code: 'invalid_request',
+};
+
+const DATA_IMAGE = /^data:image\/(jpeg|png);base64,(.+)$/;
+
+interface MaterializedImages {
+  params: CompletionParams;
+  cleanup: () => Promise<void>;
+}
+
+/**
+ * llama.rn reads multimodal images from device paths, the way the app's own
+ * chat sends picked photos. Inline data URIs from API clients are decoded
+ * to cache files for the duration of one completion, then removed.
+ */
+async function materializeImages(
+  params: CompletionParams,
+): Promise<MaterializedImages> {
+  const messages = (params.messages ?? []) as unknown as Record<
+    string,
+    unknown
+  >[];
+  const hasImages = messages.some(
+    message =>
+      Array.isArray(message.content) &&
+      message.content.some(
+        part =>
+          typeof part === 'object' &&
+          part !== null &&
+          (part as Record<string, unknown>).type === 'image_url',
+      ),
+  );
+  if (!hasImages) {
+    return {params, cleanup: async () => {}};
+  }
+  const dir = `${RNFS.CachesDirectoryPath}/local-api-images`;
+  await RNFS.mkdir(dir);
+  const written: string[] = [];
+  const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  let counter = 0;
+  const rewritten: Record<string, unknown>[] = [];
+  try {
+    for (const message of messages) {
+      if (!Array.isArray(message.content)) {
+        rewritten.push(message);
+        continue;
+      }
+      const parts: unknown[] = [];
+      for (const part of message.content as Record<string, unknown>[]) {
+        if (part.type !== 'image_url') {
+          parts.push(part);
+          continue;
+        }
+        const url = (part.image_url as {url?: unknown} | undefined)?.url;
+        const match = typeof url === 'string' ? DATA_IMAGE.exec(url) : null;
+        if (!match) {
+          throw new Error('undecodable image part');
+        }
+        const path = `${dir}/${stamp}-${counter}.${match[1] === 'png' ? 'png' : 'jpg'}`;
+        counter += 1;
+        await RNFS.writeFile(path, match[2], 'base64');
+        written.push(path);
+        parts.push({type: 'image_url', image_url: {url: path}});
+      }
+      rewritten.push({...message, content: parts});
+    }
+  } catch (error) {
+    await Promise.all(written.map(path => RNFS.unlink(path).catch(() => {})));
+    throw error;
+  }
+  return {
+    params: {
+      ...params,
+      messages: rewritten as unknown as CompletionParams['messages'],
+    },
+    cleanup: async () => {
+      await Promise.all(written.map(path => RNFS.unlink(path).catch(() => {})));
+    },
+  };
+}
 
 /** The global user layer of the chat settings, without tools. */
 export function serverBaseParams(): CompletionParams {
@@ -107,12 +194,14 @@ async function completeStreaming(
     writeSseData(channel, data);
   };
   const sent = {content: '', reasoning_content: ''};
+  const diffToolCalls = createToolCallDiffer();
   const unsent = (field: keyof typeof sent, text: string | undefined) =>
     text?.startsWith(sent[field]) ? text.slice(sent[field].length) : '';
-  const sendDeltas = (snapshot: Partial<typeof sent>) => {
+  const sendDeltas = (snapshot: CompletionStreamData) => {
     const content = unsent('content', snapshot.content);
     const reasoning = unsent('reasoning_content', snapshot.reasoning_content);
-    if (!content && !reasoning) {
+    const toolCalls = diffToolCalls(snapshot.tool_calls);
+    if (!content && !reasoning && toolCalls.length === 0) {
       return;
     }
     const delta: ChunkDelta = roleSent ? {} : {role: 'assistant'};
@@ -123,6 +212,9 @@ async function completeStreaming(
     if (reasoning) {
       delta.reasoning_content = reasoning;
       sent.reasoning_content += reasoning;
+    }
+    if (toolCalls.length > 0) {
+      delta.tool_calls = toolCalls;
     }
     roleSent = true;
     send(toChunk(delta, ids));
@@ -189,13 +281,24 @@ export async function serveChatCompletion(
     return;
   }
 
+  let materialized: MaterializedImages;
+  try {
+    materialized = await materializeImages(
+      buildChatParams(
+        request,
+        serverBaseParams(),
+        toJS(modelStore.activeModel?.stopWords) ?? [],
+      ),
+    );
+  } catch {
+    lease.end();
+    writeError(channel, BAD_IMAGE.status, BAD_IMAGE);
+    return;
+  }
+
   const run: Run = {
     lease,
-    params: buildChatParams(
-      request,
-      serverBaseParams(),
-      toJS(modelStore.activeModel?.stopWords) ?? [],
-    ),
+    params: materialized.params,
     ids: newCompletionIds(modelStore.activeModelId ?? 'local', startedAt),
     channel,
   };
@@ -211,6 +314,7 @@ export async function serveChatCompletion(
   } finally {
     unsubscribeClose();
     lease.signal.removeEventListener('abort', onAbort);
+    await materialized.cleanup();
     lease.end();
   }
 }

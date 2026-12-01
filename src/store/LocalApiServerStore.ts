@@ -14,6 +14,10 @@ import {
   OpenConnection,
 } from '../services/localApiServer';
 import {isPlusUnlocked} from '../services/plus/gate';
+import {
+  startApiKeepAlive,
+  stopApiKeepAlive,
+} from '../services/localApiServer/keepAlive';
 import NativeHardwareInfo from '../specs/NativeHardwareInfo';
 import {modelStore} from './ModelStore';
 
@@ -235,6 +239,7 @@ class LocalApiServerStore {
     this.epoch += 1;
     this.status = 'stopped';
     this.apiKey = undefined;
+    stopApiKeepAlive();
     const listener = this.listener;
     this.listener = undefined;
     listener?.close();
@@ -256,6 +261,7 @@ class LocalApiServerStore {
       runInAction(() => {
         this.status = 'running';
       });
+      startApiKeepAlive();
     });
     listener.on('error', (error: Error | string) =>
       this.fail(epoch, toListenError(error)),
@@ -284,6 +290,7 @@ class LocalApiServerStore {
       this.lastError = error;
       this.listener = undefined;
     });
+    stopApiKeepAlive();
   }
 
   private acceptConnection(

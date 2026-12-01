@@ -84,6 +84,11 @@ jest.mock('../src/specs/NativeNavigationBar', () => ({
   default: {setNavigationBarDark: jest.fn()},
 }));
 
+jest.mock('../src/specs/NativeApiKeepAlive', () => ({
+  __esModule: true,
+  default: {start: jest.fn(), stop: jest.fn()},
+}));
+
 // Mock NativeHardwareInfo TurboModule
 jest.mock('../src/specs/NativeHardwareInfo', () => ({
   __esModule: true,
